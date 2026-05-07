@@ -1,0 +1,161 @@
+---
+title: "03 · Identificación de la cohorte diabética"
+author: "Manu"
+output: html_document
+---
+
+# Objetivo
+
+Identificar el subconjunto de pacientes que constituyen la **cohorte
+diabética** del estudio, aplicando el criterio diagnóstico:
+
+> **El paciente tiene al menos un diagnóstico con código que empieza
+> por `E11` (Diabetes Mellitus tipo 2) y no tiene ningún diagnóstico
+> con código que empieza por `E13` (Otros tipos específicos de
+> diabetes).**
+
+Esta definición fija la población como **DM tipo 2 puro**, excluyendo
+los tipos atípicos (E13). En el dataset SIDIAP no hay códigos E12 ni
+E14, así que la condición es exhaustiva.
+
+El output es una lista plana de identificadores (`idp`) que el paso
+04 usará para filtrar la tabla base.
+
+## Input
+
+```
+$SIDIAP_DATA_PATH/
+└── *****.rds
+```
+
+Las rutas se configuran mediante las variables de entorno `SIDIAP_DATA_PATH` y `TFM_PROJECT_ROOT` (ver README del proyecto).
+
+## Output
+
+```
+data/03_****.rds
+```
+
+Un vector `character` con los `idp` que cumplen el criterio.
+
+## Cambios respecto al script original
+
+- **Implementación con `data.table`** en vez de `tapply`: más
+  eficiente en RAM y con sintaxis más legible.
+- **Reporta cuántos pacientes cumplen** y el porcentaje sobre el total
+  con cualquier diagnóstico — útil para la memoria del TFM.
+- **Verifica explícitamente** que no hay E12 ni E14 en el dataset (la
+  asunción del criterio).
+- **Path absoluto** en `PATH_OUT` para evitar problemas de working
+  directory entre RStudio y la consola.
+
+---
+
+# Implementación
+
+## Dependencias
+
+```{r setup, message=FALSE}
+library(data.table)
+```
+
+## Configuración
+
+```{r config}
+SIDIAP_PATH  <- Sys.getenv("SIDIAP_DATA_PATH",  unset = "/path/to/sidiap/raw")
+PROJECT_ROOT <- Sys.getenv("TFM_PROJECT_ROOT", unset = "~/TFM/modelos")
+
+PATH_IN  <- file.path(
+  SIDIAP_PATH,
+  "****.rds"
+)
+PATH_OUT <- file.path(PROJECT_ROOT, "data", "03_****.rds")
+```
+
+## Paso 1 — Cargar diagnósticos
+
+```{r step1-load}
+message("[1/3] Cargando tabla de diagnósticos…")
+diag <- readRDS(PATH_IN)
+setDT(diag)
+message("   Filas totales: ", nrow(diag))
+message("   Pacientes con ≥1 diagnóstico: ", uniqueN(diag$idp))
+```
+
+## Paso 2 — Verificar la asunción E12/E14
+
+El criterio asume que no hay códigos E12 o E14 en el dataset. Lo
+comprobamos explícitamente: si aparecen, paramos con un error para
+que se revise el criterio antes de continuar.
+
+```{r step2-verify}
+message("[2/3] Verificando asunción E12/E14…")
+
+n_e12 <- sum(startsWith(diag$cod, "E12"))
+n_e14 <- sum(startsWith(diag$cod, "E14"))
+
+if (n_e12 > 0) {
+  stop("Encontrados ", n_e12, " diagnósticos E12. ",
+       "Revisa si la cohorte debe excluirlos también.")
+}
+if (n_e14 > 0) {
+  stop("Encontrados ", n_e14, " diagnósticos E14. ",
+       "Revisa si la cohorte debe excluirlos también.")
+}
+message("   Sin códigos E12 ni E14 ✓")
+```
+
+## Paso 3 — Aplicar criterio E11 ∧ ¬E13
+
+Para cada paciente, miramos si tiene **algún** código `E11*` y
+**ningún** código `E13*`. Lo hacemos con un `data.table` group-by por
+`idp`, que es mucho más eficiente que `tapply` sobre 2.4M filas.
+
+```{r step3-filter}
+message("[3/3] Aplicando criterio E11 ∧ ¬E13…")
+
+# Por paciente: TRUE si cumple el criterio
+patient_flags <- diag[, .(
+  has_e11 = any(startsWith(cod, "E11")),
+  has_e13 = any(startsWith(cod, "E13"))
+), by = idp]
+
+diabetic_ids <- patient_flags[has_e11 & !has_e13, idp]
+
+# Métricas para la memoria del TFM
+n_total      <- uniqueN(diag$idp)
+n_e11        <- patient_flags[has_e11 == TRUE, .N]
+n_e11_no_e13 <- length(diabetic_ids)
+
+message("   Pacientes con ≥1 diagnóstico:           ", n_total)
+message("   Pacientes con E11:                      ", n_e11,
+        sprintf(" (%.1f%%)", 100 * n_e11 / n_total))
+message("   Pacientes con E11 y SIN E13 (cohorte):  ", n_e11_no_e13,
+        sprintf(" (%.1f%%)", 100 * n_e11_no_e13 / n_total))
+message("   Pacientes excluidos por tener E13:      ", n_e11 - n_e11_no_e13)
+```
+
+## Verificaciones mínimas
+
+```{r sanity-checks}
+if (length(diabetic_ids) == 0) {
+  stop("La cohorte diabética está vacía — algo va mal.")
+}
+if (anyDuplicated(diabetic_ids) > 0) {
+  stop("Hay ", sum(duplicated(diabetic_ids)),
+       " idp duplicados en la cohorte.")
+}
+if (any(is.na(diabetic_ids))) {
+  stop("Hay NAs entre los idp de la cohorte.")
+}
+
+message("Cohorte limpia: ", length(diabetic_ids), " pacientes únicos sin NAs.")
+```
+
+## Guardado
+
+```{r save}
+saveRDS(diabetic_ids, PATH_OUT)
+message("Lista guardada en: ", PATH_OUT)
+message("Tamaño: ", round(file.info(PATH_OUT)$size / 1e6, 2), " MB")
+```

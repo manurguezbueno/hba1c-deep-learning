@@ -1,0 +1,354 @@
+---
+title: "05 · Mensualización con flags de observación y forward-fill"
+author: "Manu"
+output: html_document
+---
+
+# Objetivo
+
+Convertir la tabla de eventos a una **rejilla mensual regular** para
+cada paciente, donde cada fila representa un mes calendario y todas
+las columnas tienen valor (después del relleno).
+
+Es el paso **metodológicamente más sensible** del pipeline. Aquí se
+implementan tres decisiones críticas discutidas en la fase de diseño:
+
+1. **Solo forward-fill, sin backward-fill.** El relleno hacia atrás
+   propagaría información del futuro al pasado (un valor real medido
+   en el mes 5 acabaría en los meses 1-4) y haría que cualquier modelo
+   "viera" datos que no podría tener disponibles en producción. Solo
+   hacemos forward-fill.
+
+2. **Flags `_was_observed` para cada variable numérica.** Antes del
+   forward-fill guardamos un booleano por variable que indica si esa
+   fila corresponde a una medición real o a una imputación. Permite
+   que en Python se filtre los targets a solo mediciones reales y se
+   apliquen máscaras de padding correctamente.
+
+3. **No filtramos pacientes por número mínimo de meses.** Mantenemos
+   *todos* los pacientes diabéticos: el manejo de longitud variable
+   se hace en Python con padding y máscara, no descartando aquí.
+
+## Tratamiento por tipo de variable
+
+| Tipo | Variables | Dedup mes | Forward-fill | Inicio (NA persistente) |
+|---|---|---|---|---|
+| Numérica | ACR, eGFR, HDL, LDL, Total_Cholesterol, HbA1c, Triglycerides, SBP, DBP, BMI | `mean()` | Sí | **Se mantiene como NA** (Python lo enmascarará) |
+| Comorbilidad (0/1 acumulada) | Heart_Failure, Stroke, CKD, PAD, Coronary_Ischemia, Dyslipidemia, Hypertension | `max()` | Sí | **Se rellena con 0** (asumimos: aún no diagnosticado) |
+| Estática | sexe, dnaix | `first()` | Per-paciente, sin temporalidad | Constante |
+| Derivada | age | recalculada a partir de `dat_mes` y `dnaix` | — | — |
+
+## Input
+
+```
+data/04_****.rds
+```
+
+## Output
+
+```
+data/05_****.rds
+```
+
+Estructura (32 columnas):
+
+- 2 claves: `idp`, `dat_mes` (Date, día 1 del mes)
+- 4 estáticas/derivadas: `sexe`, `dnaix`, `age`, ...
+- 7 comorbilidades (0/1)
+- 10 numéricas
+- 10 flags `_was_observed` (TRUE = medición real, FALSE = imputada o ausente)
+
+## Cambios respecto al script original
+
+- **No backward-fill** (`zoo::na.locf(fromLast = TRUE)` eliminado).
+- **Flags `_was_observed`** añadidas — no existían en el original.
+- **Dedup más cuidadosa** (mean/max/first por tipo) en vez de
+  `slice_tail(n=1)`.
+- **Filtrado de diabéticos antes**, así trabajamos sobre 14M filas en
+  vez de 64M.
+- **Implementación con `data.table`** (más eficiente que dplyr en este
+  tamaño): grid via `CJ`-like construct, joins por update, etc.
+
+---
+
+# Implementación
+
+## Dependencias
+
+```{r setup, message=FALSE}
+library(data.table)
+```
+
+## Configuración
+
+```{r config}
+PROJECT_ROOT <- Sys.getenv("TFM_PROJECT_ROOT", unset = "~/TFM/modelos")
+PATH_IN  <- file.path(PROJECT_ROOT, "data", "04_****.rds")
+PATH_OUT <- file.path(PROJECT_ROOT, "data", "05_****.rds")
+
+# Variables numéricas — agregamos por mean en dedup, forward-fill,
+# y guardamos flag _was_observed para cada una.
+NUM_VARS <- c(
+  "Albumin_Creatinine_Ratio", "eGFR", "HDL", "LDL",
+  "Total_Cholesterol", "HbA1c", "Triglycerides",
+  "SBP", "DBP", "BMI"
+)
+
+# Comorbilidades — agregamos por max en dedup (si en el mes hubo
+# diagnóstico, queda 1), forward-fill, y los meses iniciales sin
+# datos se ponen a 0 (asumimos: aún no diagnosticado).
+CAT_VARS <- c(
+  "Heart_Failure", "Stroke", "Chronic_Kidney_Disease",
+  "Peripheral_Arterial_Disease", "Coronary_Ischemia",
+  "Dyslipidemia", "Hypertension"
+)
+
+# Variables estáticas (invariantes por paciente) — se manejan aparte:
+# se extrae un valor único por paciente y se vuelve a unir al final.
+STATIC_VARS <- c("sexe", "dnaix")
+```
+
+## Paso 1 — Cargar tabla filtrada
+
+```{r step1-load}
+message("[1/9] Cargando tabla filtrada de diabéticos…")
+dt <- readRDS(PATH_IN)
+message("   Filas: ", nrow(dt), " · Pacientes: ", uniqueN(dt$idp))
+```
+
+## Paso 2 — Truncar fechas a mes y deduplicar
+
+Truncamos `dat` al primer día de cada mes (`dat_mes`) y agregamos
+las filas que caen en el mismo mes para el mismo paciente con el
+estadístico apropiado por tipo de variable.
+
+`mean(..., na.rm = TRUE)` puede devolver `NaN` si todas las medidas
+en el mes son NA (mes sin medición real). Lo convertimos a NA al
+final para mantener un tipo consistente.
+
+```{r step2-dedup}
+message("[2/9] Truncando a mes y deduplicando…")
+
+dt[, dat_mes := as.Date(format(dat, "%Y-%m-01"))]
+
+# Dedup por (idp, dat_mes) con la regla apropiada por tipo
+dedup <- dt[, c(
+  lapply(.SD[, NUM_VARS, with = FALSE],    function(x) mean(x, na.rm = TRUE)),
+  lapply(.SD[, CAT_VARS, with = FALSE],    function(x) as.integer(max(x, na.rm = TRUE))),
+  lapply(.SD[, STATIC_VARS, with = FALSE], function(x) x[1])
+), by = .(idp, dat_mes)]
+
+# NaN (mean de vacío) → NA en numéricas
+dedup[, (NUM_VARS) := lapply(.SD, function(x) {
+  x[is.nan(x)] <- NA_real_
+  x
+}), .SDcols = NUM_VARS]
+
+# Idem para comorbilidades: -Inf de max(NA's) → NA, lo dejaremos para
+# que el forward-fill lo gestione luego.
+dedup[, (CAT_VARS) := lapply(.SD, function(x) {
+  x[is.infinite(x)] <- NA_integer_
+  as.integer(x)
+}), .SDcols = CAT_VARS]
+
+setkey(dedup, idp, dat_mes)
+
+message("   Filas tras dedup: ", nrow(dedup))
+
+rm(dt); gc(verbose = FALSE)
+```
+
+## Paso 3 — Información estática aparte
+
+Extraemos `sexe` y `dnaix` a una tabla aparte (una fila por paciente)
+para no arrastrar duplicados ni NaN durante las operaciones siguientes.
+Lo volveremos a unir al final.
+
+```{r step3-static}
+message("[3/9] Aislando información estática…")
+
+static_info <- unique(dedup[, c("idp", STATIC_VARS), with = FALSE])
+
+# Por seguridad: comprobamos que cada paciente tiene un único par
+# (sexe, dnaix). Si no, hubo una inconsistencia en datos brutos.
+n_dup_static <- sum(duplicated(static_info$idp))
+if (n_dup_static > 0) {
+  warning("Hay ", n_dup_static,
+          " pacientes con múltiples valores estáticos — se usa el primero.")
+  static_info <- static_info[!duplicated(idp)]
+}
+
+# Quitamos las columnas estáticas de dedup; las re-añadiremos al final.
+dedup[, (STATIC_VARS) := NULL]
+
+message("   Pacientes con info estática: ", nrow(static_info))
+```
+
+## Paso 4 — Construir rejilla mensual completa
+
+Para cada paciente, generamos una secuencia mensual que abarca desde
+su primer mes con evento hasta el último. Esto crea las filas
+"sintéticas" que rellenaremos con forward-fill.
+
+```{r step4-grid}
+message("[4/9] Construyendo rejilla mensual…")
+
+ranges <- dedup[, .(min_m = min(dat_mes), max_m = max(dat_mes)), by = idp]
+
+grid <- ranges[, .(dat_mes = seq(min_m, max_m, by = "month")), by = idp]
+setkey(grid, idp, dat_mes)
+
+message("   Filas en la rejilla mensual: ", nrow(grid))
+message("   Meses por paciente — mediana: ",
+        median(grid[, .N, by = idp]$N))
+```
+
+## Paso 5 — Left join: rejilla + datos deduplicados
+
+Combinamos la rejilla con los datos: todos los meses de la rejilla
+existen, y los que coincidan con un mes con datos reales heredan los
+valores. Los meses sin datos quedarán con NA (que luego rellenaremos
+con forward-fill).
+
+```{r step5-join}
+message("[5/9] Uniendo rejilla con datos deduplicados…")
+
+monthly <- dedup[grid, on = .(idp, dat_mes)]
+setkey(monthly, idp, dat_mes)
+
+message("   Filas en la tabla mensual: ", nrow(monthly))
+
+rm(dedup, grid, ranges); gc(verbose = FALSE)
+```
+
+## Paso 6 — Guardar flags `_was_observed`
+
+**Paso crítico**: antes de rellenar, marcamos qué filas tienen
+medición real para cada variable numérica. Estos booleanos se
+preservan intactos al forward-fill posterior.
+
+```{r step6-flags}
+message("[6/9] Guardando flags _was_observed…")
+
+flag_names <- paste0(NUM_VARS, "_was_observed")
+
+monthly[, (flag_names) := lapply(.SD, function(x) !is.na(x)),
+        .SDcols = NUM_VARS]
+
+# Reporte: % de filas con medición real para cada variable
+for (v in NUM_VARS) {
+  pct <- 100 * mean(monthly[[paste0(v, "_was_observed")]])
+  message(sprintf("   %-25s  %6.2f%% mediciones reales", v, pct))
+}
+```
+
+## Paso 7 — Forward-fill de variables numéricas
+
+Aplicamos `nafill(type = "locf")` por paciente. **No aplicamos
+backward-fill**: los meses iniciales (anteriores a la primera
+medición) quedan como NA. Python los enmascarará en la fase de
+modelado.
+
+```{r step7-fill-numeric}
+message("[7/9] Forward-fill numéricas (sin backward-fill)…")
+
+monthly[, (NUM_VARS) := lapply(.SD, nafill, type = "locf"),
+        by = idp, .SDcols = NUM_VARS]
+
+# Reporte: % de filas con NA persistente (anteriores a la primera medición)
+for (v in NUM_VARS) {
+  pct_na <- 100 * mean(is.na(monthly[[v]]))
+  message(sprintf("   %-25s  %6.2f%% NAs tras forward-fill", v, pct_na))
+}
+```
+
+## Paso 8 — Forward-fill de comorbilidades + leading 0
+
+Igual que con numéricas, pero los NAs persistentes (meses anteriores
+a cualquier diagnóstico) se rellenan con `0`: asumimos que el
+paciente *aún no* había sido diagnosticado de esa comorbilidad.
+
+```{r step8-fill-cat}
+message("[8/9] Forward-fill comorbilidades + leading 0…")
+
+monthly[, (CAT_VARS) := lapply(.SD, function(x) {
+  x <- nafill(x, type = "locf")
+  x[is.na(x)] <- 0L
+  as.integer(x)
+}), by = idp, .SDcols = CAT_VARS]
+```
+
+## Paso 9 — Re-unir estáticas, recalcular age, ordenar columnas
+
+Volvemos a añadir `sexe` y `dnaix`, recalculamos `age` para cada mes
+(ya que cambia con el tiempo), y dejamos las columnas en un orden
+sensato.
+
+```{r step9-final}
+message("[9/9] Re-uniendo estáticas y recalculando age…")
+
+# Update join: añadimos sexe y dnaix per paciente
+monthly[static_info, on = "idp", `:=`(
+  sexe  = i.sexe,
+  dnaix = i.dnaix
+)]
+
+# Edad mensual: (dat_mes - dnaix) / 365.25, redondeada al entero
+dnaix_dates <- as.Date(as.character(monthly$dnaix), "%Y%m%d")
+monthly[, age := as.integer(as.numeric(dat_mes - dnaix_dates) / 365.25)]
+rm(dnaix_dates)
+
+# Orden final de columnas
+final_cols <- c(
+  "idp", "dat_mes", "sexe", "dnaix", "age",
+  CAT_VARS,
+  NUM_VARS,
+  flag_names
+)
+setcolorder(monthly, final_cols)
+setorder(monthly, idp, dat_mes)
+
+rm(static_info); gc(verbose = FALSE)
+```
+
+## Verificaciones mínimas
+
+```{r sanity-checks}
+message("Sanity checks…")
+
+if (anyNA(monthly$idp))     stop("`idp` con NAs.")
+if (anyNA(monthly$dat_mes)) stop("`dat_mes` con NAs.")
+if (anyNA(monthly$age))     stop("`age` con NAs.")
+
+# Comorbilidades sin NA y en {0,1}
+for (v in CAT_VARS) {
+  if (anyNA(monthly[[v]])) stop("`", v, "` tiene NAs tras forward-fill.")
+  if (!all(monthly[[v]] %in% c(0L, 1L))) {
+    stop("`", v, "` con valores fuera de {0, 1}.")
+  }
+}
+
+# Flags son booleanos
+for (v in flag_names) {
+  if (!is.logical(monthly[[v]])) {
+    stop("Flag `", v, "` no es lógico.")
+  }
+}
+
+# Las claves (idp, dat_mes) son únicas
+n_dup <- sum(duplicated(monthly[, .(idp, dat_mes)]))
+if (n_dup > 0) stop("Hay ", n_dup, " pares (idp, dat_mes) duplicados.")
+
+message("   ", nrow(monthly), " filas × ", ncol(monthly), " columnas")
+message("   Pacientes únicos: ", uniqueN(monthly$idp))
+message("   Rango de meses: ", min(monthly$dat_mes), " → ", max(monthly$dat_mes))
+message("   Sanity checks ✓")
+```
+
+## Guardado
+
+```{r save}
+saveRDS(monthly, PATH_OUT)
+message("Tabla mensual guardada en: ", PATH_OUT)
+message("Tamaño: ", round(file.info(PATH_OUT)$size / 1e9, 3), " GB")
+```

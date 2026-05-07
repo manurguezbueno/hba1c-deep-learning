@@ -1,0 +1,452 @@
+---
+title: "01 · Construcción de la tabla base a nivel de evento"
+author: "Manu"
+output: html_document
+---
+
+# Objetivo
+
+Construir la **tabla base a nivel de evento** fusionando los cuatro
+archivos RDS brutos de SIDIAP en una única tabla ancha.
+
+Cada fila de la tabla de salida representa una combinación única
+`(paciente, fecha)` donde ocurrió **al menos un evento** (análisis de
+laboratorio, medida clínica, o diagnóstico). Las comorbilidades se
+codifican como **indicadores acumulados**: `1` si el paciente ya ha
+sido diagnosticado de esa condición **a o antes** de la fecha del
+evento, `0` si no.
+
+Esta tabla es la materia prima para todos los pasos posteriores del
+pipeline: validación (`02`), filtrado de la cohorte diabética (`04`)
+y mensualización (`05`).
+
+## Inputs
+
+Archivos de entrada (entregable SIDIAP, ubicados en el servidor de cómputo):
+
+```
+$****/
+├── 01_*****.rds
+├── 02_*****.rds
+├── 03_*****.rds
+└── 04_*****.rds
+```
+
+Las rutas se configuran mediante las variables de entorno `SIDIAP_DATA_PATH` y `TFM_PROJECT_ROOT` (ver README del proyecto).
+
+## Output
+
+```
+data/01_*****.rds
+```
+
+Estructura: data.table con 22 columnas, `key = (idp, dat)`.
+Una fila por cada combinación única `(idp, dat)` donde hubo algún evento.
+
+Columnas:
+
+| Grupo | Columnas |
+|---|---|
+| Identificación | `idp`, `dat` (Date) |
+| Estáticas | `sexe`, `dnaix`, `age` |
+| Comorbilidades (int 0/1) | `Heart_Failure`, `Stroke`, `Chronic_Kidney_Disease`, `Peripheral_Arterial_Disease`, `Coronary_Ischemia`, `Dyslipidemia`, `Hypertension` |
+| Laboratorio (numéricas) | `Albumin_Creatinine_Ratio`, `eGFR`, `HDL`, `LDL`, `Total_Cholesterol`, `HbA1c`, `Triglycerides` |
+| Clínicas (numéricas) | `SBP`, `DBP`, `BMI` |
+
+## Cambios respecto al código original
+
+- **Uso sistemático de *update joins* de `data.table`** (`x[i, on=, var := i.var]`)
+  en vez de `merge()`. Esto hace el script **idempotente** — se puede
+  ejecutar dos veces sin generar columnas duplicadas `.x/.y` (bug
+  presente en el original).
+- **Liberación explícita de memoria** (`rm()` + `gc()`) entre pasos
+  grandes para no saturar el servidor compartido.
+- **Agregación por `mean()`** cuando un paciente tiene varias medidas
+  de la misma variable el mismo día (en vez de quedarse con la última).
+- **Conversión temprana de fechas** a `Date` para evitar errores de
+  conversión posteriores.
+
+## Asunciones sobre el working directory
+
+Este script asume que se ejecuta desde la raíz del proyecto
+(la carpeta `modelos/`). Todas las rutas de salida son relativas a
+ella. Por ejemplo, en el servidor:
+
+```r
+setwd("~/TFM/modelos")
+rmarkdown::render("pipeline/01_*****.Rmd")
+```
+
+---
+
+# Implementación
+
+## Dependencias
+
+```{r setup, message=FALSE}
+library(data.table)
+```
+
+## Configuración
+
+Centralizamos aquí todos los parámetros (rutas, códigos SIDIAP,
+renombrados) para que sean fáciles de revisar y modificar.
+
+```{r config}
+# Configurable mediante variables de entorno (ver README del proyecto).
+SIDIAP_PATH  <- Sys.getenv("SIDIAP_DATA_PATH",  unset = "/path/to/sidiap/raw")
+PROJECT_ROOT <- Sys.getenv("TFM_PROJECT_ROOT", unset = "~/TFM/modelos")
+
+# Ruta a los RDS brutos del entregable SIDIAP
+PATH_IN  <- SIDIAP_PATH
+
+# Ruta de salida (absoluta — no depende del working directory)
+PATH_OUT <- file.path(PROJECT_ROOT, "data", "01_*****.rds")
+
+# Definición de las 7 comorbilidades consideradas.
+# Cada entrada indica:
+#   - field: columna de la tabla diag a consultar ("agr" o "cod")
+#   - type:  "exact" (coincidencia exacta en un conjunto) o
+#            "regex" (coincidencia por expresión regular)
+#   - values: valores o patrón
+COMORBIDITY_DEFS <- list(
+  Heart_Failure                = list(field = "agr", type = "exact",
+                                      values = "IC"),
+  Stroke                       = list(field = "agr", type = "exact",
+                                      values = c("AVC", "CP_HEMOR")),
+  Chronic_Kidney_Disease       = list(field = "cod", type = "regex",
+                                      values = "^N18"),
+  Peripheral_Arterial_Disease  = list(field = "cod", type = "regex",
+                                      values = "^(I70|I71|I72|I73|I74|I77)"),
+  Coronary_Ischemia            = list(field = "cod", type = "regex",
+                                      values = "^(I20|I21|I22|I23|I24|I25)"),
+  Dyslipidemia                 = list(field = "cod", type = "regex",
+                                      values = "^E78"),
+  Hypertension                 = list(field = "cod", type = "regex",
+                                      values = "^I10")
+)
+
+# Mapa: código SIDIAP → nombre legible (laboratorio)
+LAB_RENAMES <- c(
+  CAC    = "Albumin_Creatinine_Ratio",
+  CKDEPI = "eGFR",
+  COLHDL = "HDL",
+  COLLDL = "LDL",
+  COLTOT = "Total_Cholesterol",
+  HBA1C  = "HbA1c",
+  TG     = "Triglycerides"
+)
+
+# Mapa: código SIDIAP → nombre legible (clínica)
+CLIN_RENAMES <- c(
+  EK201 = "SBP",   # Presión arterial sistólica
+  EK202 = "DBP",   # Presión arterial diastólica
+  TT103 = "BMI"    # Índice de masa corporal
+)
+```
+
+## Helper
+
+Función para filtrar la tabla de diagnósticos según una definición
+de comorbilidad. Se usa varias veces, así que la extraemos.
+
+```{r helper-filter}
+# Filtra filas de `dt_diag` que cumplen la definición `def` y devuelve
+# únicamente las columnas (idp, dat).
+filter_comorbidity <- function(dt_diag, def) {
+  if (def$type == "exact") {
+    dt_diag[get(def$field) %in% def$values, .(idp, dat)]
+  } else {
+    dt_diag[grepl(def$values, get(def$field)), .(idp, dat)]
+  }
+}
+```
+
+## Paso 1 — Información estática del paciente
+
+Cargamos la tabla `poblacio`, que es pequeña (una fila por paciente
+con fecha de nacimiento y sexo). Convertimos `dnaix` (entero con
+formato `YYYYMMDD`) a tipo `Date` para poder calcular edades
+correctamente en el paso final.
+
+Liberamos `poblacio` al terminar: el resto del script solo necesita
+`patient_static`.
+
+```{r step1-static}
+message("[1/6] Cargando información estática del paciente…")
+
+poblacio <- readRDS(file.path(PATH_IN,
+  "****.rds"))
+
+patient_static <- unique(poblacio[, .(idp, dnaix, sexe)])
+patient_static[, dnaix_date := as.Date(as.character(dnaix), "%Y%m%d")]
+
+rm(poblacio); gc(verbose = FALSE)
+message("   Pacientes únicos: ", nrow(patient_static))
+```
+
+## Paso 2 — Diagnósticos
+
+De la tabla de diagnósticos extraemos dos cosas:
+
+1. **Primera fecha de diagnóstico por paciente y comorbilidad**.
+   La necesitamos para computar los indicadores acumulados
+   (`Heart_Failure = 1` si el paciente ya había sido diagnosticado de
+   IC a la fecha del evento).
+2. **Union de todas las fechas de diagnóstico**, para que estas fechas
+   contribuyan a las filas del `event_keys` (paso 5).
+
+```{r step2-diag}
+message("[2/6] Procesando diagnósticos…")
+
+diag <- readRDS(file.path(PATH_IN,
+  "*****.rds"))
+
+# Para cada comorbilidad: mínimo de `dat` (primera aparición) por idp.
+# Convertimos el dato a Date *antes* de calcular el mínimo para que
+# `min()` trabaje con fechas y no con enteros YYYYMMDD.
+first_diag_list <- lapply(names(COMORBIDITY_DEFS), function(name) {
+  sub <- filter_comorbidity(diag, COMORBIDITY_DEFS[[name]])
+  sub[, dat := as.Date(as.character(dat), "%Y%m%d")]
+  sub <- sub[!is.na(dat)]
+  res <- sub[, .(first_date = min(dat)), by = idp]
+  res[, comorbidity := name]
+  res[]
+})
+first_diag_long <- rbindlist(first_diag_list)
+
+# Pivotamos a ancho: una fila por paciente, una columna por comorbilidad
+# con la primera fecha de diagnóstico (NA si el paciente nunca fue
+# diagnosticado de esa condición).
+first_diag_wide <- dcast(
+  first_diag_long,
+  idp ~ comorbidity,
+  value.var = "first_date"
+)
+
+# Unión de TODAS las fechas de diagnóstico (cualquier comorbilidad) para
+# que contribuyan a event_keys más tarde.
+diag_events <- unique(rbindlist(lapply(
+  COMORBIDITY_DEFS, filter_comorbidity, dt_diag = diag
+)))
+diag_events[, dat := as.Date(as.character(dat), "%Y%m%d")]
+diag_events <- unique(diag_events[!is.na(dat)])
+
+rm(diag, first_diag_list, first_diag_long); gc(verbose = FALSE)
+message("   Pacientes con ≥1 comorbilidad: ", nrow(first_diag_wide))
+message("   Eventos de diagnóstico únicos: ", nrow(diag_events))
+```
+
+## Paso 3 — Laboratorio (formato ancho)
+
+Filtramos `labs` a los códigos de interés, convertimos fechas, y
+pivotamos a formato ancho. Si un paciente tiene varias medidas de la
+misma variable el mismo día, agregamos con `mean()` — es más
+representativo que quedarnos con la última (que es lo que hacía el
+código original implícitamente).
+
+```{r step3-labs}
+message("[3/6] Procesando analíticas…")
+
+labs <- readRDS(file.path(PATH_IN,
+  "*****.rds"))
+
+labs_sel <- labs[cod %in% names(LAB_RENAMES), .(idp, dat, cod, val)]
+labs_sel[, dat := as.Date(as.character(dat), "%Y%m%d")]
+labs_sel <- labs_sel[!is.na(dat)]
+
+labs_wide <- dcast(
+  labs_sel,
+  idp + dat ~ cod,
+  value.var     = "val",
+  fun.aggregate = mean
+)
+
+# Renombrar códigos SIDIAP → nombres legibles.
+# `skip_absent = TRUE` por si algún código no apareciera en el dataset.
+setnames(labs_wide,
+         old = names(LAB_RENAMES),
+         new = unname(LAB_RENAMES),
+         skip_absent = TRUE)
+
+rm(labs, labs_sel); gc(verbose = FALSE)
+message("   Eventos de laboratorio únicos (idp, dat): ", nrow(labs_wide))
+```
+
+## Paso 4 — Clínicas (formato ancho)
+
+Mismo procedimiento para las variables clínicas (SBP, DBP, BMI).
+
+```{r step4-clin}
+message("[4/6] Procesando variables clínicas…")
+
+clin <- readRDS(file.path(PATH_IN,
+  "*****.rds"))
+
+clin_sel <- clin[cod %in% names(CLIN_RENAMES), .(idp, dat, cod, val)]
+clin_sel[, dat := as.Date(as.character(dat), "%Y%m%d")]
+clin_sel <- clin_sel[!is.na(dat)]
+
+clin_wide <- dcast(
+  clin_sel,
+  idp + dat ~ cod,
+  value.var     = "val",
+  fun.aggregate = mean
+)
+
+setnames(clin_wide,
+         old = names(CLIN_RENAMES),
+         new = unname(CLIN_RENAMES),
+         skip_absent = TRUE)
+
+rm(clin, clin_sel); gc(verbose = FALSE)
+message("   Eventos clínicos únicos (idp, dat): ", nrow(clin_wide))
+```
+
+## Paso 5 — Tabla de claves de eventos
+
+La tabla base tiene una fila por combinación única `(idp, dat)` donde
+ocurrió **cualquier** evento (lab, clínica o diagnóstico). Construimos
+esta tabla de claves como la unión de las tres fuentes.
+
+```{r step5-keys}
+message("[5/6] Construyendo tabla de claves (idp, dat)…")
+
+event_keys <- unique(rbindlist(list(
+  labs_wide[, .(idp, dat)],
+  clin_wide[, .(idp, dat)],
+  diag_events[, .(idp, dat)]
+)))
+setkey(event_keys, idp, dat)
+
+rm(diag_events); gc(verbose = FALSE)
+message("   Eventos únicos totales (idp, dat): ", nrow(event_keys))
+```
+
+## Paso 6 — Ensamblaje de la tabla base
+
+Partimos de `event_keys` y vamos añadiendo columnas mediante
+*update joins* de `data.table`. La ventaja frente a `merge()`:
+
+- **Idempotente**: si se ejecuta dos veces, no aparecen columnas
+  duplicadas (`.x/.y`), que era el bug del código original.
+- **Sin copia intermedia** de toda la tabla: `:=` modifica en sitio.
+
+```{r step6-assemble}
+message("[6/6] Ensamblando tabla base…")
+
+base_table <- copy(event_keys)
+rm(event_keys)
+
+# --- 6a) Información estática (sexo, fecha nacimiento) -------------------
+base_table[patient_static, on = "idp", `:=`(
+  sexe       = i.sexe,
+  dnaix      = i.dnaix,
+  dnaix_date = i.dnaix_date
+)]
+
+# --- 6b) Laboratorio ----------------------------------------------------
+# Añadimos cada columna de labs_wide al base_table.
+base_table[labs_wide, on = .(idp, dat), `:=`(
+  Albumin_Creatinine_Ratio = i.Albumin_Creatinine_Ratio,
+  eGFR                     = i.eGFR,
+  HDL                      = i.HDL,
+  LDL                      = i.LDL,
+  Total_Cholesterol        = i.Total_Cholesterol,
+  HbA1c                    = i.HbA1c,
+  Triglycerides            = i.Triglycerides
+)]
+
+# --- 6c) Clínicas --------------------------------------------------------
+base_table[clin_wide, on = .(idp, dat), `:=`(
+  SBP = i.SBP,
+  DBP = i.DBP,
+  BMI = i.BMI
+)]
+
+# --- 6d) Comorbilidades (indicadores acumulados) -------------------------
+# Traemos la primera fecha de diagnóstico de cada comorbilidad, con nombres
+# internos (*_first) para no colisionar con los nombres finales.
+base_table[first_diag_wide, on = "idp", `:=`(
+  hf_first  = i.Heart_Failure,
+  str_first = i.Stroke,
+  ckd_first = i.Chronic_Kidney_Disease,
+  pad_first = i.Peripheral_Arterial_Disease,
+  cad_first = i.Coronary_Ischemia,
+  dys_first = i.Dyslipidemia,
+  htn_first = i.Hypertension
+)]
+
+# Indicador acumulado: 1 si la primera fecha de diagnóstico existe y es
+# anterior o igual a la fecha del evento; 0 si no.
+base_table[, `:=`(
+  Heart_Failure               = as.integer(!is.na(hf_first)  & hf_first  <= dat),
+  Stroke                      = as.integer(!is.na(str_first) & str_first <= dat),
+  Chronic_Kidney_Disease      = as.integer(!is.na(ckd_first) & ckd_first <= dat),
+  Peripheral_Arterial_Disease = as.integer(!is.na(pad_first) & pad_first <= dat),
+  Coronary_Ischemia           = as.integer(!is.na(cad_first) & cad_first <= dat),
+  Dyslipidemia                = as.integer(!is.na(dys_first) & dys_first <= dat),
+  Hypertension                = as.integer(!is.na(htn_first) & htn_first <= dat)
+)]
+
+# Limpiamos las columnas auxiliares *_first.
+base_table[, c("hf_first", "str_first", "ckd_first",
+               "pad_first", "cad_first", "dys_first", "htn_first") := NULL]
+
+# --- 6e) Edad en la fecha del evento -------------------------------------
+# Se calcula como (dat - dnaix_date) / 365.25, redondeado al entero.
+base_table[, age := as.integer(as.numeric(dat - dnaix_date) / 365.25)]
+base_table[, dnaix_date := NULL]
+
+# --- 6f) Orden final de columnas y filas ---------------------------------
+setcolorder(base_table, c(
+  "idp", "dat", "sexe", "dnaix", "age",
+  "Heart_Failure", "Stroke", "Chronic_Kidney_Disease",
+  "Peripheral_Arterial_Disease", "Coronary_Ischemia",
+  "Dyslipidemia", "Hypertension",
+  "Albumin_Creatinine_Ratio", "eGFR", "HDL", "LDL",
+  "Total_Cholesterol", "HbA1c", "Triglycerides",
+  "SBP", "DBP", "BMI"
+))
+setorder(base_table, idp, dat)
+
+rm(patient_static, first_diag_wide, labs_wide, clin_wide); gc(verbose = FALSE)
+```
+
+## Verificaciones mínimas
+
+Chequeos rápidos para detectar errores groseros antes de guardar.
+
+```{r sanity-checks}
+# Cada check se implementa como if() + stop() para evitar la sintaxis
+# stopifnot(nombre = ...), que en algunas condiciones devuelve el
+# error "attempt to use zero-length variable name" aunque el chequeo
+# sea correcto.
+
+# Claves sin NA
+if (anyNA(base_table$idp)) stop("`idp` contiene NAs.")
+if (anyNA(base_table$dat)) stop("`dat` contiene NAs.")
+
+# Comorbilidades binarias
+cat_vars <- c("Heart_Failure", "Stroke", "Chronic_Kidney_Disease",
+              "Peripheral_Arterial_Disease", "Coronary_Ischemia",
+              "Dyslipidemia", "Hypertension")
+for (v in cat_vars) {
+  if (!all(base_table[[v]] %in% c(0L, 1L))) {
+    stop("La comorbilidad `", v, "` contiene valores fuera de {0, 1}.")
+  }
+}
+
+message("Dimensiones finales: ", nrow(base_table), " filas × ",
+        ncol(base_table), " columnas")
+message("Rango de fechas: ", min(base_table$dat), " → ", max(base_table$dat))
+message("Pacientes únicos: ", uniqueN(base_table$idp))
+```
+
+## Guardado
+
+```{r save}
+dir.create(dirname(PATH_OUT), recursive = TRUE, showWarnings = FALSE)
+saveRDS(base_table, PATH_OUT)
+message("Tabla base guardada en: ", PATH_OUT)
+```

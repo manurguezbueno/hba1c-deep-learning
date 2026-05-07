@@ -1,0 +1,142 @@
+---
+title: "04 · Filtrado a la cohorte diabética"
+author: "Manu"
+output: html_document
+---
+
+# Objetivo
+
+Restringir la **tabla base limpia** (paso 02) a solo los pacientes
+de la **cohorte diabética** (paso 03). El resultado es la tabla de
+eventos clínicos que entrará al paso 05 (mensualización).
+
+Hacer el filtrado **antes** de mensualizar (orden distinto al pipeline
+original) ahorra cómputo y RAM en el paso 05: en vez de mensualizar
+2.2M pacientes y luego filtrar a 349K, mensualizamos directamente los
+349K que nos interesan.
+
+## Inputs
+
+```
+data/02_****.rds       (64M filas × 22 cols)
+data/03_****.rds         (348,873 idp diabéticos)
+```
+
+## Output
+
+```
+data/04_****.rds
+```
+
+Misma estructura que `02_****.rds` pero solo con
+filas de pacientes de la cohorte. Esperamos ~10M filas (proporción
+349K / 2.1M × 64M ≈ 10.5M).
+
+## Cambios respecto al script original
+
+- **Inner join idiomático** con `data.table` (`x[i, on=, nomatch=NULL]`).
+- **Reporta cuántas filas/pacientes quedan** y cuántos pacientes de la
+  cohorte no tenían ningún evento (deberían ser pocos o ninguno).
+- **Sanity checks**: todos los `idp` resultantes están en la cohorte;
+  no hay duplicados de claves.
+- **Path absoluto** en outputs.
+
+---
+
+# Implementación
+
+## Dependencias
+
+```{r setup, message=FALSE}
+library(data.table)
+```
+
+## Configuración
+
+```{r config}
+PROJECT_ROOT <- Sys.getenv("TFM_PROJECT_ROOT", unset = "~/TFM/modelos")
+PATH_BASE         <- file.path(PROJECT_ROOT, "data", "02_****.rds")
+PATH_DIABETIC_IDS <- file.path(PROJECT_ROOT, "data", "03_****.rds")
+PATH_OUT          <- file.path(PROJECT_ROOT, "data", "04_****.rds")
+```
+
+## Paso 1 — Cargar inputs
+
+```{r step1-load}
+message("[1/3] Cargando tabla base y lista de diabéticos…")
+
+dt        <- readRDS(PATH_BASE)
+diab_ids  <- readRDS(PATH_DIABETIC_IDS)
+
+message("   Tabla base: ", nrow(dt), " filas, ",
+        uniqueN(dt$idp), " pacientes únicos")
+message("   Cohorte diabética: ", length(diab_ids), " pacientes")
+```
+
+## Paso 2 — Filtrar por inner join
+
+Construimos un `data.table` de una sola columna con los `idp` de la
+cohorte y hacemos un join con `on = "idp"` y `nomatch = NULL` (inner
+join: filas de `dt` cuyo `idp` no está en la cohorte se descartan).
+
+```{r step2-filter}
+message("[2/3] Filtrando…")
+
+cohort_dt <- data.table(idp = diab_ids)
+dt_filtered <- dt[cohort_dt, on = "idp", nomatch = NULL]
+
+# Re-establecer la clave (el join puede haberla deshecho)
+setkey(dt_filtered, idp, dat)
+
+message("   Filas resultantes: ", nrow(dt_filtered),
+        sprintf(" (%.1f%% del original)", 100 * nrow(dt_filtered) / nrow(dt)))
+message("   Pacientes únicos: ", uniqueN(dt_filtered$idp))
+
+# Pacientes de la cohorte SIN ningún evento clínico (no aparecen en dt)
+n_missing <- length(diab_ids) - uniqueN(dt_filtered$idp)
+if (n_missing > 0) {
+  message("   ⚠ Pacientes en la cohorte sin eventos en la tabla base: ",
+          n_missing,
+          sprintf(" (%.2f%% de la cohorte)", 100 * n_missing / length(diab_ids)))
+} else {
+  message("   Todos los pacientes de la cohorte tienen ≥1 evento ✓")
+}
+
+# Liberamos la tabla original
+rm(dt, cohort_dt); gc(verbose = FALSE)
+```
+
+## Paso 3 — Verificaciones
+
+```{r step3-checks}
+message("[3/3] Sanity checks…")
+
+# Todos los idp deben estar en la cohorte (consecuencia del inner join,
+# pero lo verificamos por si el join hubiera fallado).
+if (!all(dt_filtered$idp %in% diab_ids)) {
+  stop("Hay idp en la tabla filtrada que no están en la cohorte.")
+}
+
+# No deben haberse perdido columnas
+expected_cols <- 22
+if (ncol(dt_filtered) != expected_cols) {
+  stop("Se esperaban ", expected_cols,
+       " columnas pero hay ", ncol(dt_filtered), ".")
+}
+
+# No deben quedar NAs en idp ni dat
+if (anyNA(dt_filtered$idp)) stop("`idp` con NAs en la tabla filtrada.")
+if (anyNA(dt_filtered$dat)) stop("`dat` con NAs en la tabla filtrada.")
+
+message("   Todos los idp pertenecen a la cohorte ✓")
+message("   ", ncol(dt_filtered), " columnas (esperadas: ", expected_cols, ") ✓")
+message("   Sin NAs en claves ✓")
+```
+
+## Guardado
+
+```{r save}
+saveRDS(dt_filtered, PATH_OUT)
+message("Tabla filtrada guardada en: ", PATH_OUT)
+message("Tamaño: ", round(file.info(PATH_OUT)$size / 1e6, 1), " MB")
+```

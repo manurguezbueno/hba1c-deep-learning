@@ -1,0 +1,204 @@
+---
+title: "06 · Filtro temporal y export a Parquet"
+author: "Manu"
+output: html_document
+---
+
+# Objetivo
+
+Cerrar el pipeline R aplicando el último filtro temporal y exportando
+el dataset a **Apache Parquet** con dtypes compactos. Parquet es el
+formato que consumirá Python en los siguientes pasos del proyecto:
+
+- **Más rápido de leer** que RDS desde Python (sin pasar por `feather`
+  o conversiones intermedias).
+- **Columnar**: solo se cargan las columnas que se necesitan en cada
+  notebook.
+- **Tipos optimizados**: comorbilidades `int8`, numéricas `float32`,
+  flags `bool`. Reduce ocupación en disco y RAM en Python.
+
+## Filtro aplicado
+
+`dat_mes >= 2000-01-01`. Razón documentada en `project_hba1c_forecasting.md`:
+los 310,461 rows pre-2000 son exclusivamente diagnósticos retro-fechados
+sin mediciones reales (verificado en sesión anterior). SIDIAP digitalizó
+los datos analíticos desde 2006; cualquier evento pre-2000 que no sea
+diagnóstico es error de registro.
+
+La información clínica de los diagnósticos antiguos **no se pierde**:
+las flags `Heart_Failure`, `Hypertension`, etc. ya se han propagado por
+forward-fill a todos los rows posteriores en el paso 05.
+
+## Input
+
+```
+data/05_*****.rds       (46.7M filas × 32 cols, 217 MB)
+```
+
+## Output
+
+```
+data/06_diabetic_training_data.parquet
+```
+
+Estructura idéntica al input, pero:
+- Sin filas con `dat_mes < 2000-01-01` (≈ 46.4M filas resultantes).
+- Tipos optimizados.
+
+## Mapa de tipos
+
+| Columna(s) | Tipo R | Tipo Parquet | Bytes/fila |
+|---|---|---|---|
+| `idp` | character | `string` (dict) | ~5 (con dict encoding) |
+| `dat_mes` | Date | `date32` | 4 |
+| `sexe` | character | `string` (dict) | ~1 (2 valores únicos) |
+| `dnaix` | integer | `int32` | 4 |
+| `age` | integer | `int8` | 1 |
+| 7× comorbilidades | integer (0/1) | `int8` | 1 cada |
+| 10× numéricas | numeric | `float32` | 4 cada |
+| 10× `_was_observed` | logical | `bool` | 1 bit (encoded byte) |
+
+## Dependencias
+
+- Paquete `arrow` debe estar instalado. Si no lo está:
+  `install.packages("arrow")`.
+
+---
+
+# Implementación
+
+## Setup
+
+```{r setup, message=FALSE}
+library(data.table)
+library(arrow)
+```
+
+## Configuración
+
+```{r config}
+PROJECT_ROOT <- Sys.getenv("TFM_PROJECT_ROOT", unset = "~/TFM/modelos")
+PATH_IN  <- file.path(PROJECT_ROOT, "data", "05_diabetic_monthly_grid.rds")
+PATH_OUT <- file.path(PROJECT_ROOT, "data", "06_diabetic_training_data.parquet")
+
+CUTOFF_DATE <- as.Date("2000-01-01")
+
+# Mismas listas que en el paso 05, para mantener el mapeo de tipos
+NUM_VARS <- c(
+  "Albumin_Creatinine_Ratio", "eGFR", "HDL", "LDL",
+  "Total_Cholesterol", "HbA1c", "Triglycerides",
+  "SBP", "DBP", "BMI"
+)
+CAT_VARS <- c(
+  "Heart_Failure", "Stroke", "Chronic_Kidney_Disease",
+  "Peripheral_Arterial_Disease", "Coronary_Ischemia",
+  "Dyslipidemia", "Hypertension"
+)
+FLAG_VARS <- paste0(NUM_VARS, "_was_observed")
+```
+
+## Paso 1 — Cargar la rejilla mensual
+
+```{r step1-load}
+message("[1/4] Cargando rejilla mensual…")
+dt <- readRDS(PATH_IN)
+message("   Filas: ", nrow(dt), " · Columnas: ", ncol(dt))
+```
+
+## Paso 2 — Filtro temporal
+
+Eliminamos las filas con `dat_mes` anterior a la fecha de corte. Es
+una operación en sitio (`data.table` con condición), sin copia.
+
+```{r step2-filter}
+message("[2/4] Aplicando filtro temporal (dat_mes >= ", CUTOFF_DATE, ")…")
+
+n_before <- nrow(dt)
+dt <- dt[dat_mes >= CUTOFF_DATE]
+n_after <- nrow(dt)
+
+message("   Filas eliminadas: ", n_before - n_after,
+        sprintf(" (%.2f%%)", 100 * (n_before - n_after) / n_before))
+message("   Filas resultantes: ", n_after)
+message("   Pacientes resultantes: ", uniqueN(dt$idp))
+```
+
+## Paso 3 — Construir esquema Arrow con tipos compactos
+
+Definimos el esquema explícitamente para forzar `int8` en
+comorbilidades y `float32` en numéricas. Sin esto, `arrow` usaría por
+defecto `int32` y `float64`, doblando el tamaño en disco.
+
+```{r step3-schema}
+message("[3/4] Construyendo esquema Arrow…")
+
+# Construcción dinámica del esquema (más compacto que listar 32 campos
+# a mano y menos propenso a errores de typo)
+field_list <- c(
+  list(
+    idp     = string(),
+    dat_mes = date32(),
+    sexe    = string(),
+    dnaix   = int32(),
+    age     = int8()
+  ),
+  setNames(rep(list(int8()),    length(CAT_VARS)),  CAT_VARS),
+  setNames(rep(list(float32()), length(NUM_VARS)),  NUM_VARS),
+  setNames(rep(list(bool()),    length(FLAG_VARS)), FLAG_VARS)
+)
+
+target_schema <- do.call(schema, field_list)
+
+# Mostrar el esquema para confirmar que está correcto
+print(target_schema)
+```
+
+## Paso 4 — Convertir a Arrow Table y escribir
+
+`as_arrow_table` aplica el esquema, haciendo los downcasts necesarios
+(int → int8, double → float32). Después escribimos a parquet con
+compresión `snappy` (buen balance velocidad/tamaño para lectura
+repetida desde Python).
+
+```{r step4-write}
+message("[4/4] Escribiendo Parquet…")
+
+arrow_table <- as_arrow_table(dt, schema = target_schema)
+
+write_parquet(
+  arrow_table,
+  PATH_OUT,
+  compression = "snappy"
+)
+
+message("Parquet guardado en: ", PATH_OUT)
+message("Tamaño: ", round(file.info(PATH_OUT)$size / 1e6, 1), " MB")
+```
+
+## Verificación final
+
+Releemos el parquet para confirmar que se ha escrito correctamente y
+que los tipos son los esperados.
+
+```{r verify}
+message("Releyendo parquet para verificar…")
+
+verify_table <- read_parquet(PATH_OUT, as_data_frame = FALSE)
+
+message("   Filas: ", verify_table$num_rows)
+message("   Columnas: ", verify_table$num_columns)
+message("   Esquema:")
+print(verify_table$schema)
+
+# Comprobaciones rápidas
+if (verify_table$num_rows != n_after) {
+  stop("Filas leídas (", verify_table$num_rows,
+       ") no coinciden con las escritas (", n_after, ").")
+}
+if (verify_table$num_columns != ncol(dt)) {
+  stop("Columnas leídas (", verify_table$num_columns,
+       ") no coinciden con las escritas (", ncol(dt), ").")
+}
+
+message("Verificación ✓")
+```

@@ -1,0 +1,91 @@
+# =====================================================================
+# Data — never commit any clinical data file.
+# SIDIAP data is private and must remain on the secure compute server.
+# =====================================================================
+data/
+*.rds
+*.parquet
+*.feather
+*.csv
+*.tsv
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.npy
+*.npz
+
+# Generated outputs (regenerate from code)
+comparison/results/
+pipeline_v2/00_raw_data_inventory.txt
+*.log
+
+# Model checkpoints
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# =====================================================================
+# Python
+# =====================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments
+venv/
+env/
+.venv/
+.env
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+
+# =====================================================================
+# R
+# =====================================================================
+.Rhistory
+.Rapp.history
+.RData
+.Ruserdata
+*.Rproj.user/
+.Rproj.user
+*.Rcheck/
+
+# Knit / RMarkdown intermediate outputs
+*.html
+*.knit.md
+*.utf8.md
+
+# =====================================================================
+# Jupyter
+# =====================================================================
+.ipynb_checkpoints/
+profile_default/
+ipython_config.py
+
+# =====================================================================
+# OS
+# =====================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# =====================================================================
+# Editors / IDEs
+# =====================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

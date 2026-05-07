@@ -1,0 +1,329 @@
+---
+title: "02 · Limpieza y validación de la tabla base"
+author: "Manu"
+output: html_document
+---
+
+# Objetivo
+
+Validar la integridad de `01_base_event_table.rds` y corregir los pocos
+problemas de calidad de datos detectados durante la exploración previa
+de SIDIAP. El script se organiza en tres bloques:
+
+1. **Validación** (solo reporta, no modifica):
+   - Claves sin NA.
+   - Comorbilidades binarias (0/1).
+   - Rangos numéricos negativos o nulos.
+   - Consistencia fecha de nacimiento ≤ fecha de evento.
+   - Edad ∈ [0, 120].
+   - Consistencia SBP ≥ DBP.
+   - Valores clínicamente imposibles o improbables (flags).
+
+2. **Correcciones** (modifican los datos):
+   - `Albumin_Creatinine_Ratio`: valores `-99999` y `0` → `NA` (códigos
+     centinela de SIDIAP que indican ausencia de medida, no un valor real).
+   - `BMI`: valores fuera del rango `[10, 100]` → `NA` (físicamente
+     imposibles; mínimos como IMC 12 ocurren en caquexia extrema pero
+     son muy raros y sospechosos de error de registro).
+
+3. **Resumen final** antes de guardar: imprime cuántos valores fueron
+   convertidos a NA por variable.
+
+## Input
+
+```
+data/01_****.rds
+```
+
+## Output
+
+```
+data/02_****.rds
+```
+
+Misma estructura que el input, con los fixes aplicados. La columna
+`dat` sigue siendo `Date`, las comorbilidades `integer` (0/1), las
+numéricas `numeric`.
+
+## Decisiones clínicas documentadas
+
+Los umbrales aplicados provienen del script original y se validaron
+durante la exploración. Aquí los documento para la memoria del TFM:
+
+| Variable | Umbral bajo | Umbral alto | Justificación |
+|---|---|---|---|
+| `Albumin_Creatinine_Ratio` | `≤ 0` | `> 5000 mg/g` | CAC > 5000 es prácticamente imposible (proteinuria masiva estaría codificada de otra forma); `-99999` y `0` son códigos centinela SIDIAP. |
+| `eGFR` | `≤ 0` | `> 250 mL/min/1.73m²` | CKD-EPI rara vez excede 140; >250 es error de registro. |
+| `HDL` | `≤ 0` | `> 200 mg/dL` | HDL >200 es extremadamente raro y típicamente error de unidad. |
+| `LDL` | `≤ 0` | `> 500 mg/dL` | LDL >500 existe en hiperlipemias familiares severas; **mantener**. |
+| `Total_Cholesterol` | `≤ 0` | `> 1000 mg/dL` | Valores >1000 son incompatibles con la vida; error seguro. |
+| `HbA1c` | `≤ 0` | `> 25 %` | HbA1c >15 es muy raro; >20 solo en cetoacidosis severa. Umbral de 25 conservador. **Aplicamos fix a NA para los ≤ 0** (HbA1c es la variable objetivo y biológicamente debe ser positiva). |
+| `Triglycerides` | `≤ 0` | `> 5000 mg/dL` | Quilomicronemia puede dar 3000-5000; >5000 es improbable. |
+| `SBP` | `< 50` | `> 300 mmHg` | SBP <50 incompatible con circulación viable; >300 muy raro. |
+| `DBP` | `< 20` | `> 200 mmHg` | DBP <20 es shock severo; >200 es crisis hipertensiva extrema. |
+| `BMI` | `< 10` | `> 100` | IMC <10 incompatible con la vida; >100 clínicamente imposible. **Aplicamos fix a NA.** |
+
+Los *flags* se reportan pero **no se aplican** como fix automático
+(excepto ACR y BMI), porque:
+- Los valores marcados representan un porcentaje ínfimo del dataset.
+- Aplicar NAs masivos introduciría más imputaciones aguas abajo.
+- Mantener el valor original permite que el paso 05 (forward-fill) decida.
+
+---
+
+# Implementación
+
+## Dependencias
+
+```{r setup, message=FALSE}
+library(data.table)
+```
+
+## Configuración
+
+```{r config}
+PROJECT_ROOT <- Sys.getenv("TFM_PROJECT_ROOT", unset = "~/TFM/modelos")
+PATH_IN  <- file.path(PROJECT_ROOT, "data", "01_base_event_table.rds")
+PATH_OUT <- file.path(PROJECT_ROOT, "data", "02_base_event_table_clean.rds")
+
+# Variables categóricas que deben ser 0/1
+CAT_VARS <- c(
+  "Heart_Failure", "Stroke", "Chronic_Kidney_Disease",
+  "Peripheral_Arterial_Disease", "Coronary_Ischemia",
+  "Dyslipidemia", "Hypertension"
+)
+
+# Variables numéricas que deben ser positivas
+NUM_VARS <- c(
+  "Albumin_Creatinine_Ratio", "eGFR", "HDL", "LDL",
+  "Total_Cholesterol", "HbA1c", "Triglycerides",
+  "SBP", "DBP", "BMI"
+)
+
+# Definición de flags clínicos: (variable, función que devuelve TRUE si
+# la fila es "sospechosa"). Se aplican sobre valores no-NA.
+OUTLIER_FLAGS <- list(
+  Albumin_Creatinine_Ratio = function(x) x <= 0 | x > 5000,
+  eGFR                     = function(x) x <= 0 | x > 250,
+  HDL                      = function(x) x <= 0 | x > 200,
+  LDL                      = function(x) x <= 0 | x > 500,
+  Total_Cholesterol        = function(x) x <= 0 | x > 1000,
+  HbA1c                    = function(x) x <= 0 | x > 25,
+  Triglycerides            = function(x) x <= 0 | x > 5000,
+  SBP                      = function(x) x <= 0 | x < 50 | x > 300,
+  DBP                      = function(x) x <= 0 | x < 20 | x > 200,
+  BMI                      = function(x) x <= 0 | x < 10 | x > 100
+)
+```
+
+## Paso 1 — Cargar la tabla base
+
+```{r step1-load}
+message("[1/4] Cargando tabla base…")
+dt <- readRDS(PATH_IN)
+message("   Dimensiones: ", nrow(dt), " filas × ", ncol(dt), " columnas")
+```
+
+## Paso 2 — Validaciones (solo reporta)
+
+Este bloque no modifica `dt`. Sirve para documentar el estado de los
+datos antes de aplicar fixes y para detectar regresiones en futuras
+re-ejecuciones del pipeline.
+
+### 2a) Claves sin NA
+
+```{r val-keys}
+message("[2/4] Validaciones…")
+
+if (anyNA(dt$idp)) {
+  stop("`idp` contiene NAs — algo falló en el paso 01.")
+}
+if (anyNA(dt$dat)) {
+  stop("`dat` contiene NAs — algo falló en el paso 01.")
+}
+message("   Claves (idp, dat): sin NAs ✓")
+```
+
+### 2b) Comorbilidades binarias
+
+Deben ser 0 o 1 en todas las filas. Si alguna contiene otro valor,
+es que el paso 01 tuvo un bug.
+
+```{r val-binary}
+cat_check <- sapply(CAT_VARS, function(v) all(dt[[v]] %in% c(0L, 1L)))
+if (!all(cat_check)) {
+  bad <- names(cat_check)[!cat_check]
+  stop("Comorbilidades con valores fuera de {0,1}: ",
+       paste(bad, collapse = ", "))
+}
+message("   Comorbilidades: todas en {0,1} ✓")
+```
+
+### 2c) Numéricas no-positivas
+
+Reporta cuántos valores son `<= 0` en cada variable numérica
+(excluyendo NAs). Útil para confirmar que el fix de ACR y BMI
+tiene efecto, y que las demás variables no tienen ceros/negativos
+inesperados.
+
+```{r val-numeric}
+non_positive_counts <- sapply(NUM_VARS, function(v) {
+  x <- dt[[v]]
+  sum(!is.na(x) & x <= 0)
+})
+message("   Valores ≤ 0 por variable (no-NA):")
+for (v in names(non_positive_counts)) {
+  n <- non_positive_counts[[v]]
+  if (n > 0) message(sprintf("     %-25s  %d", v, n))
+}
+if (all(non_positive_counts == 0)) {
+  message("     (ninguna)")
+}
+```
+
+### 2d) Consistencia fecha-nacimiento
+
+Detecta filas donde `dat` sea *anterior* a `dnaix` (fecha de evento
+antes del nacimiento — imposible).
+
+```{r val-dob}
+dnaix_as_date <- as.Date(as.character(dt$dnaix), "%Y%m%d")
+n_before_birth <- sum(dt$dat < dnaix_as_date, na.rm = TRUE)
+if (n_before_birth > 0) {
+  warning("Hay ", n_before_birth, " filas con `dat` < `dnaix`.")
+} else {
+  message("   Fechas coherentes (dat ≥ dnaix) ✓")
+}
+```
+
+### 2e) Rango de edad
+
+Detecta filas con edad negativa o >120 años.
+
+```{r val-age}
+n_bad_age <- sum(!is.na(dt$age) & (dt$age < 0 | dt$age > 120))
+if (n_bad_age > 0) {
+  warning("Hay ", n_bad_age, " filas con edad fuera de [0, 120].")
+} else {
+  message("   Edad en rango [0, 120] ✓")
+}
+```
+
+### 2f) Coherencia SBP ≥ DBP
+
+La sistólica debe ser mayor que la diastólica. Excepciones son
+errores de registro.
+
+```{r val-bp}
+n_bp_inverted <- sum(
+  !is.na(dt$SBP) & !is.na(dt$DBP) & dt$SBP < dt$DBP
+)
+if (n_bp_inverted > 0) {
+  warning("Hay ", n_bp_inverted, " filas con SBP < DBP.")
+} else {
+  message("   SBP ≥ DBP ✓")
+}
+```
+
+### 2g) Valores clínicamente improbables (flags)
+
+Para cada variable, cuenta los valores fuera del rango clínicamente
+razonable. Se reporta pero **no se modifica automáticamente** (excepto
+ACR y BMI, en el paso 3).
+
+```{r val-flags}
+flag_counts <- sapply(names(OUTLIER_FLAGS), function(v) {
+  x <- dt[[v]]
+  sum(!is.na(x) & OUTLIER_FLAGS[[v]](x))
+})
+message("   Valores clínicamente improbables por variable:")
+for (v in names(flag_counts)) {
+  n <- flag_counts[[v]]
+  pct <- 100 * n / sum(!is.na(dt[[v]]))
+  message(sprintf("     %-25s  %8d  (%.4f%% de los no-NA)", v, n, pct))
+}
+```
+
+## Paso 3 — Correcciones (modifican los datos)
+
+Solo dos fixes, ambos con justificación clínica explícita arriba.
+
+### 3a) `Albumin_Creatinine_Ratio`: códigos centinela a NA
+
+En SIDIAP, los valores `-99999` y `0` en `CAC` no representan medidas
+reales: son códigos que indican "no medido" o "error". Los convertimos
+a `NA` para que el pipeline los trate como ausencia de medida.
+
+```{r fix-acr}
+message("[3/4] Aplicando correcciones…")
+
+n_before <- sum(is.na(dt$Albumin_Creatinine_Ratio))
+dt[Albumin_Creatinine_Ratio %in% c(-99999, 0),
+   Albumin_Creatinine_Ratio := NA_real_]
+n_after <- sum(is.na(dt$Albumin_Creatinine_Ratio))
+message("   ACR: ", n_after - n_before,
+        " valores convertidos a NA (códigos -99999 y 0)")
+```
+
+### 3b) `BMI`: extremos fuera de [10, 100] a NA
+
+Valores extremos en BMI son casi con certeza errores de registro
+(unidades equivocadas, dígito extra, etc.). Los pasamos a `NA`.
+
+```{r fix-bmi}
+n_before <- sum(is.na(dt$BMI))
+dt[BMI < 10 | BMI > 100, BMI := NA_real_]
+n_after <- sum(is.na(dt$BMI))
+message("   BMI: ", n_after - n_before,
+        " valores convertidos a NA (fuera de [10, 100])")
+```
+
+### 3c) `HbA1c`: valores no-positivos a NA
+
+Aplicamos el mismo criterio que con ACR. Los valores de HbA1c ≤ 0
+no representan medidas reales (HbA1c es un porcentaje, biológicamente
+siempre > 0): probablemente códigos centinela ("no medido") o valores
+por debajo del límite de detección. Como HbA1c es nuestra **variable
+objetivo**, conviene tratarlos como ausentes para evitar contaminar
+el modelo.
+
+```{r fix-hba1c}
+n_before <- sum(is.na(dt$HbA1c))
+dt[!is.na(HbA1c) & HbA1c <= 0, HbA1c := NA_real_]
+n_after <- sum(is.na(dt$HbA1c))
+message("   HbA1c: ", n_after - n_before,
+        " valores convertidos a NA (no-positivos)")
+```
+
+## Paso 4 — Re-validación post-fix
+
+Confirmamos que los fixes han tenido el efecto esperado. El número
+de outliers detectados por los flags debe haber bajado para ACR y BMI.
+
+```{r revalidate}
+message("[4/4] Re-validando después de los fixes…")
+
+flag_counts_after <- sapply(names(OUTLIER_FLAGS), function(v) {
+  x <- dt[[v]]
+  sum(!is.na(x) & OUTLIER_FLAGS[[v]](x))
+})
+
+changed <- flag_counts != flag_counts_after
+if (any(changed)) {
+  message("   Variables con cambios:")
+  for (v in names(changed)[changed]) {
+    message(sprintf("     %-25s  antes=%d  después=%d",
+                    v, flag_counts[[v]], flag_counts_after[[v]]))
+  }
+} else {
+  message("   Sin cambios en flags (esperable si los fixes no aplicaron).")
+}
+```
+
+## Guardado
+
+```{r save}
+saveRDS(dt, PATH_OUT)
+message("Tabla limpia guardada en: ", PATH_OUT)
+message("Tamaño: ", round(file.info(PATH_OUT)$size / 1e9, 3), " GB")
+```
